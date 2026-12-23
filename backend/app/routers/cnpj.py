@@ -53,6 +53,7 @@ def _validate_cnpj(raw: str) -> str:
     responses={
         404: {"model": ErrorResponse, "description": "CNPJ not found"},
         422: {"model": ErrorResponse, "description": "Invalid CNPJ format"},
+        429: {"model": ErrorResponse, "description": "Upstream rate limit reached"},
         502: {"model": ErrorResponse, "description": "Upstream API error"},
     },
     summary="Look up a CNPJ",
@@ -88,6 +89,7 @@ async def lookup_cnpj(
     responses={
         404: {"model": ErrorResponse, "description": "CNPJ not found"},
         422: {"model": ErrorResponse, "description": "Invalid CNPJ format"},
+        429: {"model": ErrorResponse, "description": "Upstream rate limit reached"},
         502: {"model": ErrorResponse, "description": "Upstream API error"},
     },
     summary="Look up a CNPJ with full ownership tree",

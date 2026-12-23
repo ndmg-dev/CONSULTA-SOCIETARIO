@@ -5,60 +5,85 @@ import { formatCnpj } from '../utils/cnpj'
 import jsPDF from 'jspdf'
 import autoTable from 'jspdf-autotable'
 
+const MAX_AUTO_RETRIES = 2
+
+const isFailure = (r) => r.invalid || r.status === 'Erro'
+
+// 404 and 422 are definitive answers; anything else may succeed later
+const isRetryable = (r) => r.status === 'Erro' && r.temporario
+
+const pjLabel = (r) => {
+  if (isFailure(r)) return 'NAO VERIFICADO'
+  return r.has_pj_partners ? 'SIM' : 'NAO'
+}
+
+async function fetchResult(cnpj) {
+  try {
+    const { company } = await lookupCnpj(cnpj)
+    return {
+      cnpj,
+      status: 'Sucesso',
+      razao_social: company.razao_social,
+      situacao: company.situacao_cadastral,
+      capital: company.capital_social,
+      socios: company.qsa.map(s => `${s.nome || s.nome_socio} (${s.qual || s.qualificacao_socio}) [${s.tipo}]`),
+      detalhes: company,
+      has_pj_partners: company.has_pj_partners
+    }
+  } catch (error) {
+    const detail = error.response?.data?.detail
+    return {
+      cnpj,
+      status: 'Erro',
+      erro_detalhe: typeof detail === 'string' ? detail : 'Erro na consulta',
+      temporario: ![404, 422].includes(error.response?.status),
+      razao_social: '-',
+      situacao: '-',
+      capital: 0,
+      socios: [],
+      detalhes: null,
+      has_pj_partners: false
+    }
+  }
+}
+
 export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
-  const [results, setResults] = useState([])
+  const [resultsByCnpj, setResultsByCnpj] = useState({})
+  const [queue, setQueue] = useState(cnpjs)
   const [currentIndex, setCurrentIndex] = useState(0)
+  const [isRetrying, setIsRetrying] = useState(false)
   const [isProcessing, setIsProcessing] = useState(true)
-  const [isCanceled, setIsCanceled] = useState(false)
   const [expandedRows, setExpandedRows] = useState({})
   
   // New state to filter by PJ Partners
   const [showOnlyPj, setShowOnlyPj] = useState(true)
+  const [run, setRun] = useState({ id: 0, cnpjs })
 
   useEffect(() => {
     let active = true
 
     const processQueue = async () => {
-      for (let i = 0; i < cnpjs.length; i++) {
-        if (!active || isCanceled) break
-        
-        const current = cnpjs[i]
-        setCurrentIndex(i)
-        
-        try {
-          const data = await lookupCnpj(current)
-          setResults(prev => [...prev, {
-            cnpj: current,
-            status: 'Sucesso',
-            razao_social: data.company.razao_social,
-            situacao: data.company.situacao_cadastral,
-            capital: data.company.capital_social,
-            socios: data.company.qsa.map(s => `${s.nome || s.nome_socio} (${s.qual || s.qualificacao_socio}) [${s.tipo}]`),
-            detalhes: data.company,
-            has_pj_partners: data.company.has_pj_partners
-          }])
-        } catch (error) {
-          const detail = error.response?.data?.detail || 'Erro na consulta'
-          setResults(prev => [...prev, {
-            cnpj: current,
-            status: 'Erro',
-            erro_detalhe: detail,
-            razao_social: '-',
-            situacao: '-',
-            capital: 0,
-            socios: [],
-            detalhes: null,
-            has_pj_partners: false
-          }])
-        }
+      let pending = run.cnpjs
+      setIsProcessing(true)
 
-        await new Promise(r => setTimeout(r, 500))
+      // First pass, then automatic passes over what failed temporarily
+      for (let pass = 0; pass <= MAX_AUTO_RETRIES && pending.length > 0; pass++) {
+        const failed = []
+        setQueue(pending)
+        setIsRetrying(pass > 0 || run.id > 0)
+
+        for (let i = 0; i < pending.length; i++) {
+          setCurrentIndex(i)
+          const result = await fetchResult(pending[i])
+          if (!active) return
+          setResultsByCnpj(prev => ({ ...prev, [result.cnpj]: result }))
+          if (isRetryable(result)) failed.push(result.cnpj)
+        }
+        setCurrentIndex(pending.length)
+        pending = failed
       }
-      
-      if (active) {
-        setCurrentIndex(cnpjs.length)
-        setIsProcessing(false)
-      }
+
+      setIsProcessing(false)
     }
 
     processQueue()
@@ -66,14 +91,25 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
     return () => {
       active = false
     }
-  }, [cnpjs, isCanceled])
+  }, [run])
 
-  const progress = cnpjs.length === 0 ? 0 : Math.min(100, Math.round((currentIndex / cnpjs.length) * 100))
+  const results = useMemo(
+    () => cnpjs.map(c => resultsByCnpj[c]).filter(Boolean),
+    [cnpjs, resultsByCnpj]
+  )
+  const retryable = results.filter(isRetryable)
+  const notFoundCount = results.filter(r => r.status === 'Erro' && !r.temporario).length
 
-  const toggleRow = (index) => {
+  const handleRetry = () => {
+    setRun(prev => ({ id: prev.id + 1, cnpjs: retryable.map(r => r.cnpj) }))
+  }
+
+  const progress = queue.length === 0 ? 0 : Math.min(100, Math.round((currentIndex / queue.length) * 100))
+
+  const toggleRow = (cnpj) => {
     setExpandedRows(prev => ({
       ...prev,
-      [index]: !prev[index]
+      [cnpj]: !prev[cnpj]
     }))
   }
 
@@ -82,37 +118,41 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
     const all = [
       ...results,
       ...invalidInputs.map(inv => ({
-        cnpj: inv, status: 'Inválido', razao_social: '-', invalid: true, has_pj_partners: false
+        cnpj: inv, status: 'Inválido', razao_social: '-', situacao: '-', capital: 0, socios: [],
+        erro_detalhe: 'CNPJ inválido', invalid: true, has_pj_partners: false
       }))
     ]
     if (showOnlyPj) {
-      return all.filter(r => r.has_pj_partners)
+      // Failures stay visible: whether they have a PJ partner is unknown
+      return all.filter(r => r.has_pj_partners || isFailure(r))
     }
     return all
   }, [results, invalidInputs, showOnlyPj])
 
   const handleExportCSV = () => {
-    const headers = ['CNPJ', 'Status', 'Tem Socio PJ', 'Razao Social', 'Situacao Cadastral', 'Capital Social', 'Socios']
+    const headers = ['CNPJ', 'Status', 'Tem Socio PJ', 'Razao Social', 'Situacao Cadastral', 'Capital Social', 'Socios', 'Detalhe do Erro']
     const csvRows = [
       headers.join(','),
       ...filteredItems.map(r => [
         r.invalid ? `"${r.cnpj.replace(/"/g, '""')}"` : formatCnpj(r.cnpj),
         r.status,
-        r.has_pj_partners ? 'SIM' : 'NAO',
+        pjLabel(r),
         `"${(r.razao_social || '').replace(/"/g, '""')}"`,
         r.situacao || '-',
         r.capital || 0,
-        `"${(r.socios?.join('; ') || '').replace(/"/g, '""')}"`
+        `"${(r.socios?.join('; ') || '').replace(/"/g, '""')}"`,
+        `"${(r.erro_detalhe || '').replace(/"/g, '""')}"`
       ].join(','))
     ]
-    const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + csvRows.join('\n')
-    const encodedUri = encodeURI(csvContent)
+    const blob = new Blob(['\uFEFF' + csvRows.join('\n')], { type: 'text/csv;charset=utf-8' })
+    const url = URL.createObjectURL(blob)
     const link = document.createElement('a')
-    link.setAttribute('href', encodedUri)
+    link.setAttribute('href', url)
     link.setAttribute('download', `consulta-societaria-${new Date().getTime()}.csv`)
     document.body.appendChild(link)
     link.click()
     document.body.removeChild(link)
+    URL.revokeObjectURL(url)
   }
 
   const handleExportPDF = () => {
@@ -121,12 +161,12 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
     
     if (showOnlyPj) {
       doc.setFontSize(10)
-      doc.text('(Filtro aplicado: Apenas empresas com Sócios PJ)', 14, 22)
+      doc.text('(Filtro aplicado: empresas com Sócios PJ e consultas não concluídas)', 14, 22)
     }
 
     const tableData = filteredItems.map(r => {
-      if (r.invalid) {
-        return [r.cnpj, 'Inválido', 'NÃO', '-', '-', '-', '-']
+      if (isFailure(r)) {
+        return [r.invalid ? r.cnpj : formatCnpj(r.cnpj), r.status, 'NÃO VERIFICADO', '-', '-', '-', r.erro_detalhe]
       }
       const sociosStr = r.socios.join('\n')
       return [
@@ -164,7 +204,7 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
             Análise automática de múltiplas empresas
           </p>
         </div>
-        <Button variant="secondary" onClick={() => { setIsCanceled(true); onBack(); }} style={{ height: 'fit-content' }}>
+        <Button variant="secondary" onClick={onBack} style={{ height: 'fit-content' }}>
           Voltar
         </Button>
       </div>
@@ -174,7 +214,7 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
         <div style={{ background: 'var(--bg-surface-elevated)', padding: 'var(--space-lg)', borderRadius: 'var(--radius-md)', border: '1px solid var(--border-strong)' }}>
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 'var(--space-sm)' }}>
             <span style={{ fontSize: 'var(--font-size-lg)', fontWeight: '500' }}>
-              Progresso
+              {isRetrying ? 'Repetindo consultas que falharam' : 'Progresso'}
             </span>
             <span style={{ fontSize: 'var(--font-size-xl)', fontWeight: 'bold', color: 'var(--accent-gold)' }}>
               {progress}%
@@ -192,9 +232,30 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
           </div>
           
           <div style={{ display: 'flex', justifyContent: 'space-between', marginTop: 'var(--space-sm)', color: 'var(--text-secondary)', fontSize: 'var(--font-size-sm)' }}>
-            <span>Consultando CNPJ {cnpjs[currentIndex] ? formatCnpj(cnpjs[currentIndex]) : '...'}</span>
-            <span>{currentIndex} de {cnpjs.length} processados</span>
+            <span>Consultando CNPJ {queue[currentIndex] ? formatCnpj(queue[currentIndex]) : '...'}</span>
+            <span>{currentIndex} de {queue.length} processados</span>
           </div>
+        </div>
+      )}
+
+      {/* FAILURES */}
+      {!isProcessing && (retryable.length + notFoundCount + invalidInputs.length) > 0 && (
+        <div role="alert" style={{ textAlign: 'left', display: 'flex', flexWrap: 'wrap', gap: '1rem', justifyContent: 'space-between', alignItems: 'center', padding: 'var(--space-md)', borderRadius: 'var(--radius-md)', border: '1px solid var(--color-error)' }}>
+          <div>
+            <p style={{ fontWeight: '600', color: 'var(--color-error)' }}>
+              Consultas não concluídas: {retryable.length + notFoundCount + invalidInputs.length}
+            </p>
+            <p style={{ color: 'var(--text-secondary)', fontSize: 'var(--font-size-sm)' }}>
+              {[
+                retryable.length > 0 && `falha na consulta: ${retryable.length}`,
+                notFoundCount > 0 && `não encontrados ou recusados: ${notFoundCount}`,
+                invalidInputs.length > 0 && `CNPJ inválido: ${invalidInputs.length}`
+              ].filter(Boolean).join(' · ')}. Não foi possível verificar se há sócio PJ.
+            </p>
+          </div>
+          {retryable.length > 0 && (
+            <Button variant="secondary" onClick={handleRetry}>Tentar novamente</Button>
+          )}
         </div>
       )}
 
@@ -239,20 +300,20 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
               </tr>
             )}
             {filteredItems.map((r, idx) => {
-              const isExpanded = expandedRows[idx]
+              const isExpanded = expandedRows[r.cnpj]
               return (
                 <React.Fragment key={idx}>
                   <tr 
-                    onClick={() => !r.invalid && toggleRow(idx)}
+                    onClick={() => !isFailure(r) && toggleRow(r.cnpj)}
                     style={{ 
                       borderBottom: '1px solid var(--border-subtle)', 
-                      cursor: r.invalid ? 'default' : 'pointer',
+                      cursor: isFailure(r) ? 'default' : 'pointer',
                       background: isExpanded ? 'rgba(184, 155, 100, 0.05)' : 'transparent',
                       transition: 'background 0.2s ease'
                     }}
                   >
                     <td style={{ padding: '1rem', textAlign: 'center', color: 'var(--text-muted)' }}>
-                      {!r.invalid && (
+                      {!isFailure(r) && (
                         <span style={{ transform: isExpanded ? 'rotate(90deg)' : 'rotate(0deg)', display: 'inline-block', transition: 'transform 0.2s ease' }}>
                           ▶
                         </span>
@@ -262,15 +323,17 @@ export default function BatchResults({ cnpjs, invalidInputs, onBack }) {
                       {r.invalid ? r.cnpj : formatCnpj(r.cnpj)}
                     </td>
                     <td style={{ padding: '1rem' }}>
-                      {r.has_pj_partners 
+                      {isFailure(r)
+                        ? <span title={r.erro_detalhe} style={{ display: 'inline-block', padding: '0.25rem 0.5rem', border: '1px solid var(--color-error)', color: 'var(--color-error)', borderRadius: '4px', fontSize: '0.75rem', fontWeight: '600' }}>NÃO VERIFICADO</span>
+                        : r.has_pj_partners
                         ? <span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', background: 'rgba(184, 155, 100, 0.15)', color: 'var(--accent-gold)', borderRadius: '4px', fontSize: '0.75rem', fontWeight: '600' }}>TEM SÓCIO PJ</span> 
                         : <span style={{ display: 'inline-block', padding: '0.25rem 0.5rem', background: 'rgba(210, 211, 213, 0.1)', color: 'var(--text-muted)', borderRadius: '4px', fontSize: '0.75rem', fontWeight: '600' }}>SEM PJ</span>
                       }
                     </td>
-                    <td style={{ padding: '1rem', fontWeight: '500' }}>{r.razao_social}</td>
+                    <td style={{ padding: '1rem', fontWeight: '500' }}>{isFailure(r) ? r.erro_detalhe : r.razao_social}</td>
                   </tr>
                   
-                  {isExpanded && !r.invalid && (
+                  {isExpanded && !isFailure(r) && (
                     <tr style={{ background: 'var(--bg-deep)' }}>
                       <td colSpan="4" style={{ padding: '0' }}>
                         <div style={{ padding: '1.5rem', borderBottom: '1px solid var(--border-strong)' }}>

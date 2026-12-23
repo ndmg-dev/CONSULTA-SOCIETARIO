@@ -100,6 +100,9 @@ npm run dev
 | `CNPJ_API_BASE_URL` | `https://brasilapi.com.br/api/cnpj/v1` | URL base da API de CNPJ |
 | `MAX_RECURSION_DEPTH` | `3` | Profundidade máxima da árvore societária |
 | `CACHE_TTL_HOURS` | `24` | Tempo de vida do cache em horas |
+| `CNPJ_API_MIN_INTERVAL_SECONDS` | `1.05` | Intervalo médio entre consultas à BrasilAPI (limite de cerca de 60 por minuto) |
+| `CNPJ_API_BURST` | `10` | Consultas seguidas permitidas antes de aplicar o intervalo |
+| `CNPJ_API_RETRY_BUDGET_SECONDS` | `30` | Tempo máximo de espera e novas tentativas por consulta |
 
 ---
 
