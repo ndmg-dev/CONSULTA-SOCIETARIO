@@ -1,6 +1,8 @@
 import React, { useState } from 'react'
 import Button from './Button'
-import { cleanCnpj, isCnpj } from '../utils/cnpj'
+import { cleanCnpj, validateCnpj } from '../utils/cnpj'
+
+const MAX_CNPJS = 1000
 
 export default function BatchSearchForm({ onStartBatch }) {
   const [text, setText] = useState('')
@@ -12,25 +14,27 @@ export default function BatchSearchForm({ onStartBatch }) {
     // Extrair possíveis CNPJs do texto (separados por quebra de linha, vírgula, etc)
     const rawList = text.split(/[\n,;]+/).map(s => s.trim()).filter(Boolean)
     
-    const validCnpjs = []
+    const uniqueCnpjs = new Set()
     const invalidInputs = []
 
     rawList.forEach(item => {
       const cleaned = cleanCnpj(item)
-      if (isCnpj(cleaned)) {
-        validCnpjs.push(cleaned)
+      if (validateCnpj(cleaned)) {
+        uniqueCnpjs.add(cleaned)
       } else {
         invalidInputs.push(item)
       }
     })
+
+    const validCnpjs = [...uniqueCnpjs]
 
     if (validCnpjs.length === 0) {
       setError('Nenhum CNPJ válido encontrado na lista.')
       return
     }
 
-    if (validCnpjs.length > 200) {
-      setError('Por favor, limite a consulta a no máximo 200 CNPJs por vez.')
+    if (validCnpjs.length > MAX_CNPJS) {
+      setError(`Por favor, limite a consulta a no máximo ${MAX_CNPJS} CNPJs por vez.`)
       return
     }
 
@@ -81,7 +85,7 @@ export default function BatchSearchForm({ onStartBatch }) {
       )}
       
       <p className="search-form__helper" style={{ marginTop: '1rem' }}>
-        As consultas serão processadas em fila para evitar bloqueios.
+        As consultas são feitas em fila, cerca de 55 por minuto, para respeitar o limite da BrasilAPI. CNPJs repetidos são consultados uma única vez.
       </p>
     </form>
   )

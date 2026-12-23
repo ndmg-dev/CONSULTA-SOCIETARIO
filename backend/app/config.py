@@ -19,6 +19,12 @@ class Settings(BaseSettings):
     MAX_RECURSION_DEPTH: int = 3
     CACHE_TTL_HOURS: int = 24
 
+    # BrasilAPI answers 429 above roughly 60 requests/minute.
+    CNPJ_API_MIN_INTERVAL_SECONDS: float = 1.05
+    CNPJ_API_BURST: int = 10
+    # Total time a lookup may spend waiting for its turn and retrying.
+    CNPJ_API_RETRY_BUDGET_SECONDS: float = 30.0
+
     model_config = {"env_file": ".env"}
 
 

@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import time
 from datetime import datetime, timedelta, timezone
 
 import httpx
@@ -11,11 +13,21 @@ from fastapi import HTTPException
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.config import Settings
+from app.config import Settings, settings as app_settings
 from app.models import CnpjCache
 from app.schemas import CompanyData, Partner
+from app.services.rate_limiter import RateLimiter
 
 logger = logging.getLogger(__name__)
+
+# Shared by all requests: the upstream limit applies to the whole server.
+_rate_limiter = RateLimiter(
+    interval=app_settings.CNPJ_API_MIN_INTERVAL_SECONDS,
+    burst=app_settings.CNPJ_API_BURST,
+)
+
+_REQUEST_TIMEOUT_SECONDS = 15.0
+_DEFAULT_PAUSE_SECONDS = 5.0
 
 
 class CnpjService:
@@ -103,37 +115,75 @@ class CnpjService:
     # ------------------------------------------------------------------
 
     async def _fetch_from_api(self, cnpj: str) -> dict:
-        """Call BrasilAPI and return the raw JSON response dict."""
+        """Call BrasilAPI and return the raw JSON response dict.
+
+        Calls are paced, and rate limits (429), upstream 5xx and network
+        errors are retried until the retry budget runs out.
+        """
         url = f"{self.settings.CNPJ_API_BASE_URL}/{cnpj}"
-        try:
-            async with httpx.AsyncClient(timeout=30.0) as client:
-                response = await client.get(url)
+        deadline = time.monotonic() + self.settings.CNPJ_API_RETRY_BUDGET_SECONDS
+        rate_limited = False
 
-            if response.status_code == 404:
-                raise HTTPException(
-                    status_code=404,
-                    detail="CNPJ não encontrado",
-                )
+        async with httpx.AsyncClient(timeout=_REQUEST_TIMEOUT_SECONDS) as client:
+            while True:
+                if not await _rate_limiter.acquire(deadline):
+                    # Still queued or paused: no upstream answer in time.
+                    raise self._rate_limit_error()
 
-            if response.status_code != 200:
-                logger.error(
-                    "BrasilAPI returned status %s for CNPJ %s",
-                    response.status_code,
-                    cnpj,
-                )
-                raise HTTPException(
-                    status_code=502,
-                    detail="Erro ao consultar BrasilAPI",
-                )
+                try:
+                    response = await client.get(url)
+                except httpx.HTTPError as exc:
+                    logger.warning("HTTP error fetching CNPJ %s: %r", cnpj, exc)
+                    rate_limited = False
+                else:
+                    status = response.status_code
+                    if status == 200:
+                        return response.json()
+                    if status == 404:
+                        raise HTTPException(
+                            status_code=404,
+                            detail="CNPJ não encontrado",
+                        )
+                    if status == 400:
+                        raise HTTPException(status_code=422, detail="CNPJ inválido")
 
-            return response.json()
+                    logger.warning(
+                        "BrasilAPI returned status %s for CNPJ %s", status, cnpj
+                    )
+                    rate_limited = status == 429
+                    if status != 429 and status < 500:
+                        raise self._upstream_error()
 
-        except httpx.HTTPError as exc:
-            logger.exception("HTTP error fetching CNPJ %s: %s", cnpj, exc)
-            raise HTTPException(
-                status_code=502,
-                detail="Erro ao consultar BrasilAPI",
-            ) from exc
+                pause = _DEFAULT_PAUSE_SECONDS
+                if rate_limited:
+                    pause = self._retry_after(response) or pause
+                    _rate_limiter.pause(pause)
+
+                if time.monotonic() + pause > deadline:
+                    raise (
+                        self._rate_limit_error()
+                        if rate_limited
+                        else self._upstream_error()
+                    )
+                if not rate_limited:
+                    await asyncio.sleep(1)
+
+    @staticmethod
+    def _retry_after(response: httpx.Response) -> float | None:
+        """Parse a ``Retry-After`` header given in seconds."""
+        value = response.headers.get("retry-after", "")
+        return float(value) if value.isdigit() and int(value) > 0 else None
+
+    @staticmethod
+    def _rate_limit_error() -> HTTPException:
+        return HTTPException(
+            status_code=429,
+            detail="Limite de consultas da BrasilAPI atingido. Tente novamente em instantes.",
+        )
+
+    @staticmethod
+    def _upstream_error() -> HTTPException:
+        return HTTPException(status_code=502, detail="Erro ao consultar BrasilAPI")
 
     # ------------------------------------------------------------------
     # Parsing helpers

@@ -6,7 +6,7 @@ import { cleanCnpj } from './cnpj'
  */
 const api = axios.create({
   baseURL: '',
-  timeout: 30000,
+  timeout: 60000,
   headers: {
     'Content-Type': 'application/json',
   },
@@ -30,7 +30,10 @@ export async function lookupCnpj(cnpj) {
  */
 export async function getOwnershipTree(cnpj) {
   const cleaned = cleanCnpj(cnpj)
-  const response = await api.get(`/api/cnpj/${cleaned}/ownership`)
+  const response = await api.get(`/api/cnpj/${cleaned}/ownership`, {
+    // Resolves many companies, paced by the upstream rate limit
+    timeout: 180000,
+  })
   return response.data
 }
 
